@@ -1,11 +1,11 @@
 """
  Names:       Francis Hampton, Emily Gillespie, Daniel Dobyns, and Joshua Taylor
- Date:        November 15, 2026
- Assignment:  SDC435L Group Project - Week 1: Redis Integration
+ Date:        November 22, 2026
+ Assignment:  SDC435L Group Project - Week 2: MongoDB Integration
  Program:     GitHub Archive Explorer (main.py)
  Objective:   A menu-driven Python application that imports the
-              GitHubArchive-Dataset into a Redis key-value database,
-              performs CRUD (Create, Read, Update, Delete) operations on
+              GitHubArchive-Dataset into databases, performs
+              CRUD (Create, Read, Update, Delete) operations on
               commit records, and provides three analysis features:
                 1. Language leaderboard                (Sorted Sets)
                 2. Repository popularity & licenses    (Sorted Sets + Hashes)
@@ -15,10 +15,12 @@
 import hashlib
 import json
 import os
+import re
 import time
 import zipfile
 
 import redis
+import pymongo
 
 # Read settings from a .env file if python-dotenv is installed (optional)
 try:
@@ -32,6 +34,7 @@ except ImportError:
 # --
 REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 DATA_PATH = os.path.expanduser(os.getenv("DATA_PATH", "data/GitHubArchive-Dataset.zip"))  # the .zip or a folder
 
 # Common words that are not added to the keyword search index
@@ -370,12 +373,303 @@ def redis_menu(r):
         else:
             print("Invalid option.")
 
+# --
+# 11/22/26 Addition - ★★★ WEEK 2 - MONGODB SECTION ★★★
+# --
+
+# --
+# MongoDB helper functions
+# --
+def mongo_connect():
+    """Connect to the local Mongo database and make sure it is running."""
+    print("Connecting to local Mongo database...")
+    myClient = pymongo.MongoClient(MONGO_URI, serverSelectionTimeoutMS=3000)
+    try:
+        myClient.admin.command("ping")
+    except pymongo.errors.PyMongoError:
+        print("\nERROR: Could not connect to MongoDB.")
+        print("Start the MongoDB server (mongod) and try again.")
+        return None
+    print("Connected!!")
+    return myClient["GitHubArchive"]
+
+
+def mongo_insert(myCollection, documents, batch_size=5000):
+    """Insert documents in batches with insert_many (much faster than insert_one)."""
+    batch, total = [], 0
+    for doc in documents:
+        batch.append(doc)
+        if len(batch) == batch_size:
+            myCollection.insert_many(batch)
+            total += len(batch)
+            batch = []
+    if batch:
+        myCollection.insert_many(batch)
+        total += len(batch)
+    return total
+
+
+def mongo_ask_for_commit(db, action):
+    """Show sample hashes, ask for one, and return (hash, commit document)."""
+    print("Sample commit hashes:")
+    for doc in db["Commits"].aggregate([{"$sample": {"size": 3}}]):
+        print("  " + doc["commit"])
+    sha = input("Enter the commit hash to {}: ".format(action)).strip()
+    commit = db["Commits"].find_one({"commit": sha}, {"_id": 0})
+    if not commit:
+        print("No commit found with hash {}.".format(sha))
+    return sha, commit
+
+
+# --
+# ***MONGODB CREATE SECTION***
+# --
+def mongo_load_dataset(db):
+    """Import the dataset into MongoDB collections."""
+    if db.list_collection_names():
+        if input("MongoDB already has data. Clear it and reload? (y/n): ").strip().lower() != "y":
+            return
+        for name in db.list_collection_names():
+            db[name].drop()
+
+    print("Importing data from {} ...".format(DATA_PATH))
+
+    # Commits -> Commits collection (repo_name is saved as plain text)
+    def unique_commits():
+        seen = set()
+        for name in ("Commits.json", "Sample_Commits.json"):
+            for commit in read_file(name):
+                if commit["commit"] in seen:
+                    continue  # some commits appear in both files
+                seen.add(commit["commit"])
+                commit["repo_name"] = repo_of(commit)
+                yield commit
+    mongo_insert(db["Commits"], unique_commits())
+
+    # Watcher counts -> Repos collection (watch_count saved as a number)
+    mongo_insert(db["Repos"], ({"repo_name": repo["repo_name"], "watch_count": int(repo["watch_count"])}
+                               for repo in read_file("Sample_Repos.json")))
+
+    # Licenses -> Licenses collection
+    mongo_insert(db["Licenses"], read_file("Licenses.json"))
+
+    # Languages -> Languages collection (only repos that list a language)
+    print("  (Languages.json is large - this takes a few minutes)")
+    def languages():
+        for row in read_file("Languages.json"):
+            if row.get("language"):
+                yield {"repo_name": row["repo_name"],
+                       "language": [{"name": lang["name"], "bytes": int(lang["bytes"])}
+                                    for lang in row["language"]]}
+    mongo_insert(db["Languages"], languages())
+
+    # Indexes make searching and sorting these fields much faster
+    print("  Creating indexes...")
+    db["Commits"].create_index("commit", unique=True)
+    db["Commits"].create_index("repo_name")
+    db["Repos"].create_index("repo_name")
+    db["Repos"].create_index([("watch_count", pymongo.DESCENDING)])
+    db["Licenses"].create_index("repo_name")
+    db["Languages"].create_index("repo_name")
+
+    print("\nData imported successfully!!")
+    print("List of available collections in this database: ")
+    print(db.list_collection_names())
+    print("{:,} commits, {:,} repositories, {:,} language documents.".format(
+        db["Commits"].count_documents({}), db["Repos"].count_documents({}),
+        db["Languages"].count_documents({})))
+
+
+def mongo_create_commit(db):
+    print("\n~ Create a Commit ~")
+    repo = input("Repository name (owner/repo): ").strip()
+    name = input("Author name: ").strip()
+    message = input("Commit message: ").strip()
+    if not (repo and name and message):
+        print("All three fields are required.")
+        return
+
+    # Make a Git-style 40-character hash
+    sha = hashlib.sha1("{}{}{}{}".format(repo, name, message, time.time()).encode()).hexdigest()
+    newData = {"commit": sha, "author": {"name": name}, "message": message,
+               "subject": message, "parent": [], "repo_name": repo}
+    db["Commits"].insert_one(newData)
+    print("New document inserted with hash: {}".format(sha))
+
+
+# --
+# ***MONGODB READ SECTION***
+# --
+def mongo_read_commit(db):
+    print("\n~ Read a Commit ~")
+    sha, commit = mongo_ask_for_commit(db, "read")
+    if commit:
+        print("\n  Repository: {}".format(commit.get("repo_name")))
+        print("  Author:     {}".format(author_of(commit)))
+        print("  Message:    {}".format(" ".join((commit.get("message") or "").split())[:100]))
+        if input("\nShow full document? (y/n): ").strip().lower() == "y":
+            print(json.dumps(commit, indent=2))
+
+
+# --
+# ***MONGODB UPDATE SECTION***
+# --
+def mongo_update_commit(db):
+    print("\n~ Update a Commit ~")
+    sha, commit = mongo_ask_for_commit(db, "update")
+    if not commit:
+        return
+    print("1. Commit message\n2. Author name\n3. Repository name")
+    choice = input("Field to update: ").strip()
+    value = input("New value: ").strip()
+    if choice not in ("1", "2", "3") or not value:
+        print("Update cancelled.")
+        return
+
+    if choice == "1":
+        updateData = {"$set": {"message": value, "subject": value}}
+    elif choice == "2":
+        updateData = {"$set": {"author.name": value}}   # dot notation updates a nested field
+    else:
+        updateData = {"$set": {"repo_name": value}}
+    db["Commits"].update_one({"commit": sha}, updateData)
+
+    print("Document has been updated to: ")
+    updated = db["Commits"].find_one({"commit": sha}, {"_id": 0, "repo_name": 1, "author": 1, "subject": 1})
+    print(updated)
+
+
+# --
+# ***MONGODB DELETE SECTION***
+# --
+def mongo_delete_commit(db):
+    print("\n~ Delete a Commit ~")
+    sha, commit = mongo_ask_for_commit(db, "delete")
+    if not commit or input("Are you sure? (y/n): ").strip().lower() != "y":
+        return
+
+    print("Number of documents before: {:,}".format(db["Commits"].count_documents({})))
+    db["Commits"].delete_one({"commit": sha})
+    print("Number of documents after:  {:,}".format(db["Commits"].count_documents({})))
+    print("Commit deleted.")
+
+
+# --
+# ***MONGODB KEY FEATURES***
+# --
+def mongo_language_leaderboard(db):
+    """Feature 1: rank languages using an aggregation pipeline."""
+    print("\n~ Language Leaderboard ~")
+    print("1. By number of repositories\n2. By total size of code (bytes)")
+    field = "bytes" if input("Choose: ").strip() == "2" else "repos"
+    n = ask_number("How many languages to show", 15)
+    print("Counting... (this can take a few seconds)")
+
+    pipeline = [
+        {"$unwind": "$language"},                        # one document per language
+        {"$group": {"_id": "$language.name",             # group by language name
+                    "repos": {"$sum": 1},
+                    "bytes": {"$sum": "$language.bytes"}}},
+        {"$sort": {field: -1}},
+        {"$limit": n},
+    ]
+    rows = [(doc["_id"], doc[field]) for doc in db["Languages"].aggregate(pipeline)]
+    print_ranking(rows)
+
+
+def mongo_repo_popularity(db):
+    """Feature 2: most-watched repositories, repository lookup, license breakdown."""
+    print("\n~ Repository Popularity & Licenses ~")
+    print("1. Most-watched repositories\n2. Look up a repository\n3. License breakdown")
+    choice = input("Choose: ").strip()
+
+    if choice == "1":
+        query = db["Repos"].find({}, {"_id": 0}).sort("watch_count", pymongo.DESCENDING)
+        rows = [(doc["repo_name"], doc["watch_count"])
+                for doc in query.limit(ask_number("How many to show"))]
+        print_ranking(rows)
+    elif choice == "2":
+        repo = input("Repository name (owner/repo): ").strip()
+        repo_doc = db["Repos"].find_one({"repo_name": repo})
+        license_doc = db["Licenses"].find_one({"repo_name": repo})
+        language_doc = db["Languages"].find_one({"repo_name": repo})
+        print("\n  Repository: {}".format(repo))
+        if repo_doc:
+            # Rank = number of repositories with more watchers, plus one
+            rank = db["Repos"].count_documents({"watch_count": {"$gt": repo_doc["watch_count"]}}) + 1
+            print("  Watchers:   {:,} (rank #{:,})".format(repo_doc["watch_count"], rank))
+        print("  License:    {}".format(license_doc["license"] if license_doc else "not listed"))
+        print("  Languages:  {}".format(", ".join(lang["name"] for lang in language_doc["language"])
+                                        if language_doc else "not listed"))
+        print("  Commits in dataset: {}".format(db["Commits"].count_documents({"repo_name": repo})))
+    elif choice == "3":
+        pipeline = [{"$group": {"_id": "$license", "count": {"$sum": 1}}},
+                    {"$sort": {"count": -1}}]
+        print_ranking([(doc["_id"], doc["count"]) for doc in db["Licenses"].aggregate(pipeline)])
+
+
+def mongo_commit_search(db):
+    """Feature 3: keyword search on commit messages and top contributors."""
+    print("\n~ Commit Search & Top Contributors ~")
+    print("1. Search commit messages\n2. Most active authors\n3. Repositories with the most commits")
+    choice = input("Choose: ").strip()
+
+    if choice == "1":
+        words = input("Keyword(s), e.g. memory leak: ").split()
+        if not words:
+            print("Enter at least one word.")
+            return
+        # $regex finds the word anywhere in the message; $and requires ALL the words
+        query = {"$and": [{"message": {"$regex": re.escape(w), "$options": "i"}} for w in words]}
+        print("\n{:,} commits found.".format(db["Commits"].count_documents(query)))
+        showFields = {"_id": False, "commit": True, "repo_name": True, "message": True}
+        for doc in db["Commits"].find(query, showFields).limit(10):
+            print("  {}  {:<30} {}".format(doc["commit"][:10], doc["repo_name"][:30],
+                                          " ".join(doc.get("message", "").split())[:60]))
+    elif choice in ("2", "3"):
+        field = "$author.name" if choice == "2" else "$repo_name"
+        pipeline = [{"$group": {"_id": field, "commits": {"$sum": 1}}},
+                    {"$sort": {"commits": -1}},
+                    {"$limit": ask_number("How many to show")}]
+        print_ranking([(doc["_id"] or "unknown", doc["commits"])
+                       for doc in db["Commits"].aggregate(pipeline)])
+
+
+# --
+# MongoDB menu
+# --
+def mongo_menu(db):
+    actions = {"1": mongo_load_dataset, "2": mongo_create_commit, "3": mongo_read_commit,
+               "4": mongo_update_commit, "5": mongo_delete_commit,
+               "6": mongo_language_leaderboard, "7": mongo_repo_popularity,
+               "8": mongo_commit_search}
+    while True:
+        print("\n ★ MongoDB({:,} commits stored)★".format(db["Commits"].count_documents({})))
+        print("1. Load dataset into MongoDB")
+        print("2. Create a commit")
+        print("3. Read a commit")
+        print("4. Update a commit")
+        print("5. Delete a commit")
+        print("6. Language leaderboard")
+        print("7. Repository popularity & licenses")
+        print("8. Commit search & top contributors")
+        print("0. Back to main menu")
+        choice = input("Choose an option: ").strip()
+        if choice == "0":
+            return
+        if choice in actions:
+            try:
+                actions[choice](db)
+            except pymongo.errors.PyMongoError as error:
+                print("MongoDB error!! {}".format(error))
+        else:
+            print("Invalid option.")
 
 def main():
     while True:
         print("\n ★ ★ ★ GitHub Archive Explorer★ ★ ★")
         print("1. Redis")
-        print("2. MongoDB    (coming Week 2)")
+        print("2. MongoDB")
         print("3. Cassandra  (coming Week 3)")
         print("4. Neo4j      (coming Week 4)")
         print("5. SQLite     (coming Week 5)")
@@ -385,7 +679,11 @@ def main():
             r = connect()
             if r:
                 redis_menu(r)
-        elif choice in ("2", "3", "4", "5"):
+        elif choice == "2":
+            db = mongo_connect()
+            if db is not None:
+                mongo_menu(db)
+        elif choice in ("3", "4", "5"):
             print("This database will be added in a later week.")
         elif choice == "0":
             print("\nProgram has ended!!")
