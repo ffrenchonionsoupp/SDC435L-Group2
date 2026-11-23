@@ -6,7 +6,7 @@ redis>=5.0
 python-dotenv>=1.0
 
 # Week 2 - MongoDB (uncomment when added)
-# pymongo>=4.6
+pymongo>=4.6
 
 # Week 3 - Cassandra (uncomment when added)
 # cassandra-driver>=3.29
