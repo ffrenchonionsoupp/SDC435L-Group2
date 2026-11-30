@@ -1,17 +1,25 @@
 # GitHub Archive Explorer - Python dependencies
+# SDC435L Group Project
 # Install with: pip install -r requirements.txt
+# Each database driver is optional: if one will not install, only that
+# database's menu is unavailable and the rest of the app still runs.
 
 # Week 1 - Redis
-redis>=5.0
+redis>=5.0              # Redis client (redis-py)
+
+# Week 2 - MongoDB
+pymongo>=4.6            # MongoDB client
+
+# Week 3 - Cassandra
+cassandra-driver>=3.29  # Cassandra client (DataStax Python driver)
+
+# Optional: reads settings from a .env file
 python-dotenv>=1.0
-
-# Week 2 - MongoDB (uncomment when added)
-pymongo>=4.6
-
-# Week 3 - Cassandra (uncomment when added)
-# cassandra-driver>=3.29
 
 # Week 4 - Neo4j (uncomment when added)
 # neo4j>=5.20
 
 # Week 5 - SQLite uses Python's built-in sqlite3 module (no install needed)
+
+# Standard-library modules also used (no install needed):
+# json, os, re, zipfile, hashlib, time
