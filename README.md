@@ -8,7 +8,7 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 |------|-----------|-----------------------|--------------|
 | 1    | Redis     | In-memory key-value   | Complete     |
 | 2    | MongoDB   | Document              | Complete     |
-| 3    | Cassandra | Wide-column           | Planned...   |
+| 3    | Cassandra | Wide-column           | Complete     |
 | 4    | Neo4j     | Graph                 | Planned...   |
 | 5    | SQLite    | Relational            | Planned...   |
 
@@ -23,6 +23,9 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 - **Git**
 - **Redis Server 7.x** (Week 1)
 - **MongoDB Community Server 6.x or newer** (Week 2)
+- **Apache Cassandra 4.x or newer** (Week 3)
+
+You only need the database servers you want to use. Each database has its own menu, and a menu that cannot connect simply shows an error message.
 
 ## Setup
 ### 1. Clone the repository
@@ -34,30 +37,36 @@ cd SDC435L-Group2
 ```bash
 pip install -r requirements.txt
 ```
-This installs `redis` and `pymongo`. Both are needed because `main.py` imports both. `python-dotenv` is optional; if it will not install, the app still runs and uses its default settings.
+This installs `redis`, `pymongo`, `cassandra-driver`, and the optional `python-dotenv`. Each package is optional: if one will not install, only that database's menu is unavailable and the app tells you which package is missing.
 
-### 3. Start Redis
-#### Linux
+### 3. Start the database servers
+#### Redis (Linux)
 ```bash
 sudo apt install redis-server
 sudo service redis-server start
 redis-cli ping
 # Expected output: PONG
 ```
-### 4. Start MongoDB
-#### Windows
-MongoDB usually runs as a Windows service. In a Command Prompt opened **as administrator**:
+#### MongoDB
+Windows (Command Prompt **as administrator**):
 ```cmd
 net start MongoDB
 ```
-If there is no service, run `mongod` in its own window and leave it open.
-#### Linux
+Linux:
 ```bash
 sudo systemctl start mongod
 ```
 MongoDB runs at `mongodb://localhost:27017/` by default.
 
-### 5. Add the dataset
+#### Cassandra (Linux / course Ubuntu VM)
+```bash
+sudo systemctl start cassandra
+nodetool status
+# Look for "UN" (Up / Normal) next to 127.0.0.1
+```
+Cassandra can take a minute to start. If `nodetool status` shows an error, wait and try again. 
+
+### 4. Add the dataset
 The dataset is **not** included in the repository because it is too large for GitHub.
 
 1. Download `GitHubArchive-Dataset.zip` from the course page or https://ecpi.instructure.com/courses/168279/files/42293011?verifier=j69DUlactxQ5XhqHNnAgvTdNuGMOSme9cpDj3ODC&wrap=1
@@ -68,17 +77,30 @@ The dataset is **not** included in the repository because it is too large for Gi
 
 The application reads the files straight from the zip.
 
-### 6. Configure environment variables (optional)
+### 5. Configure environment variables (optional)
 Only needed if your settings or dataset location are different. Create a file named `.env` in the project root:
 ```env
 REDIS_HOST=localhost
 REDIS_PORT=6379
 MONGO_URI=mongodb://localhost:27017/
+CASS_HOST=127.0.0.1
+CASS_PORT=9042
 DATA_PATH=data/GitHubArchive-Dataset.zip
 ```
-`DATA_PATH` can also point to the zip somewhere else (for example `~/Downloads/GitHubArchive-Dataset.zip`), or to a folder of the extracted `.json` files. `MONGO_URI` must end at `27017/` — nothing after the slash.
+- `DATA_PATH` can also point to the zip somewhere else (for example `~/Downloads/GitHubArchive-Dataset.zip`), or to a folder of the extracted `.json` files.
+- `MONGO_URI` must end at `27017/`, with nothing after the slash.
 
-| File | Records | Contents | Used in Weeks 1 & 2 |
+**Database logins (optional).** If your MongoDB or Cassandra server requires a username and password (see the "Securing a MongoDB/Cassandra Database" guided practices), add them to `.env`:
+```env
+MONGO_USER=newAdminUser
+MONGO_PASSWORD=yourPassword
+CASS_USER=cassUser
+CASS_PASSWORD=yourPassword
+```
+Passwords are read from `.env` and never written in the code. `.env` is listed in `.gitignore`, so it is never committed.
+
+### Dataset files
+| File | Records | Contents | Used for |
 |---|---|---|---|
 | `Commits.json`, `Sample_Commits.json` | 25,000 each | Commit hash, author, committer, message, parent commits, repository name | CRUD, Feature 3 |
 | `Languages.json` | ~3.3 million | Each repository's languages and bytes of code | Feature 1 |
@@ -99,15 +121,16 @@ python main.py       # Windows
  ★ ★ ★ GitHub Archive Explorer★ ★ ★
 1. Redis
 2. MongoDB
-3. Cassandra  (coming Week 3)
+3. Cassandra
 4. Neo4j      (coming Week 4)
 5. SQLite     (coming Week 5)
 0. Exit
 ```
-### Redis menu
+### Database menus
+Redis, MongoDB, and Cassandra all have the same options, so their results can be compared side by side:
 ```
- ★ Redis(0 commits stored)★
-1. Load dataset into Redis
+ ★ Cassandra(0 commits stored)★
+1. Load dataset into Cassandra
 2. Create a commit
 3. Read a commit
 4. Update a commit
@@ -117,27 +140,17 @@ python main.py       # Windows
 8. Commit search & top contributors
 0. Back to main menu
 ```
-### MongoDB menu
-```
- ★ MongoDB(0 commits stored)★
-1. Load dataset into MongoDB
-2. Create a commit
-3. Read a commit
-4. Update a commit
-5. Delete a commit
-6. Language leaderboard
-7. Repository popularity & licenses
-8. Commit search & top contributors
-0. Back to main menu
-```
-Both databases have the same options, so their results can be compared side by side.
-
-**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB because `Languages.json` is large.
+**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB and Cassandra because `Languages.json` is large.
 
 ### Things to try
 - **Options 3–5:** copy one of the sample commit hashes that are shown.
 - **Option 7 → 2:** look up `FreeCodeCamp/FreeCodeCamp` or `apple/swift`.
+- **Option 7 → 3 (Cassandra):** license distribution with a text bar chart.
 - **Option 8 → 1:** search commit messages for `memory leak`.
+- **Option 8 → 4 (Cassandra):** list the commits of `apple/swift`.
+
+### Input checks
+All typed input is cleaned before it is used: extra spaces and control characters are removed and the length is limited. Commit hashes must be 40 characters of `0-9` and `a-f`, repository names must look like `owner/repo`, and menu choices and numbers are validated. Values are always passed to the databases as parameters (never pasted into query text), so typed input cannot change a query.
 
 ---
 
@@ -153,7 +166,7 @@ Both databases have the same options, so their results can be compared side by s
 
 ## Week 2 Features (MongoDB)
 
-Data is stored in the `GitHubArchive` database in four collections — each JSON record becomes one document:
+Data is stored in the `GitHubArchive` database in four collections. Each JSON record becomes one document:
 
 | Collection | Documents | Fields |
 |---|---|---|
@@ -170,15 +183,39 @@ Data is stored in the `GitHubArchive` database in four collections — each JSON
 | **2. Repository popularity & licenses** | Most-watched repositories, a lookup that combines all four collections (watchers, rank, license, languages, commit count), and a license breakdown. | `find().sort().limit()`, `$gt` for rank, `$group` | Sample_Repos, Licenses, Languages, Commits |
 | **3. Commit search & top contributors** | Case-insensitive keyword search on commit messages (every word must match), most active authors, and repositories with the most commits. | `$regex` with `$and`, `$group` | Commits, Sample_Commits |
 
+## Week 3 Features (Cassandra)
+
+Data is stored in the `GitHubArchive` keyspace (`SimpleStrategy`, replication factor 1). Cassandra can only find rows quickly by their **partition key**, so each table is designed around one question the app asks, and some data is copied into more than one table:
+
+| Table | Primary key | Answers |
+|---|---|---|
+| `commits` | `commit_hash` | Look up one commit (CRUD) |
+| `commits_by_repo` | `((repo_name), commit_hash)` | All commits for one repository |
+| `commit_words` | `((word), commit_hash)` | Which commits contain a word (keyword search) |
+| `repos` | `repo_name` | One repository's watchers, license, and languages |
+| `repos_by_watchers` | `((bucket), watch_count, repo_name)` sorted `watch_count DESC` | Most-watched repositories, already in order |
+| `language_stats` | `language` (counters `repo_count`, `code_bytes`) | Language totals |
+| `license_counts` | `license` (counter `repo_count`) | License distribution |
+| `author_commits`, `repo_commits` | author / repository (counter `commit_count`) | Top authors and repositories |
+| `stats` | `name` (counter `total`) | Number of commits stored |
+
+| Feature | Description | Cassandra / CQL concepts | Dataset files |
+|---|---|---|---|
+| **Data loader** | Creates the keyspace and tables, then writes rows with prepared statements, sending 100 requests at a time (`execute_concurrent_with_args`). Totals are counted in Python and saved once to counter tables. Reloading drops and recreates the keyspace. | Keyspace, replication, prepared statements, upserts | Commits, Sample_Commits, Sample_Repos, Licenses, Languages |
+| **CRUD** | Create, read, update, and delete commits by commit hash. Every change is also made in the copied tables and counters so all tables stay in step. | `INSERT`, `SELECT ... WHERE commit_hash = %s`, `UPDATE ... SET`, `DELETE` | Commits, Sample_Commits |
+| **1. Language leaderboard** | Ranks languages by number of repositories or bytes of code from the `language_stats` counter table (sorted in Python, because Cassandra cannot sort a whole table). | Counter columns | Languages |
+| **2. Repository popularity & licenses** | Most-watched repositories read straight from the sorted `repos_by_watchers` partition, a repository lookup with its rank (a `COUNT(*)` range on the clustering column), and a license distribution with percentages and a text bar chart. | Clustering order, range queries, counters | Sample_Repos, Licenses, Languages |
+| **3. Commit search & top contributors** | Keyword search (one partition per word, results intersected for multiple words), most active authors, repositories with the most commits (trending repositories), and a list of a repository's commits from its partition. | Partition-key lookups, counters | Commits, Sample_Commits |
+
 ---
 
 ## Project Structure
 ```
 .
-├── main.py           # Application: menus, Redis and MongoDB CRUD, and analysis features
+├── main.py           # Application: menus, Redis, MongoDB, and Cassandra CRUD and features
 ├── data/             # GitHubArchive-Dataset.zip goes here (not committed)
 ├── requirements.txt
-├── .env              # Optional local settings (not committed)
+├── .env              # Optional local settings and logins (not committed)
 └── README.md
 ```
 
@@ -189,9 +226,12 @@ Data is stored in the `GitHubArchive` database in four collections — each JSON
 |---|---|
 | `ERROR: Could not connect to Redis` | Start Redis (`sudo service redis-server start`) and check with `redis-cli ping`. |
 | `ERROR: Could not connect to MongoDB` | Start MongoDB (`net start MongoDB` as administrator on Windows, or `sudo systemctl start mongod` on Linux). |
+| `ERROR: Could not connect to Cassandra` | Start Cassandra (`sudo systemctl start cassandra`), wait a minute, and check with `nodetool status`. |
+| `The ... package is not installed` | Install the package named in the message, e.g. `pip install cassandra-driver`. If it still fails, run `python -m pip install <package>`. |
 | `pymongo.errors.InvalidURI: Bad database name` | `MONGO_URI` has extra text after `27017/`. It should be exactly `mongodb://localhost:27017/`. |
-| `ModuleNotFoundError: No module named 'redis'` or `'pymongo'` | Run `pip install -r requirements.txt`. If it still fails, run `python -m pip install redis pymongo`. |
+| `Invalid hash` or `Invalid repository name` | Copy a full 40-character hash from the samples shown, and type repositories as `owner/repo`. |
 | `Commits.json not found - skipped` | Make sure the zip is at `data/GitHubArchive-Dataset.zip`, or set `DATA_PATH` to where it is saved. |
-| Keyword search finds nothing (Redis) | Use words with 3+ letters. Very common words (e.g. "the", "fix", "update") are not indexed. MongoDB's search has no such limit. |
-| MongoDB loading or the language leaderboard is slow | `Languages.json` has about 3.3 million rows — give it a few minutes to load and a few seconds per leaderboard query. |
+| Keyword search finds nothing (Redis, Cassandra) | Use words with 3+ letters. Very common words (e.g. "the", "fix", "update") are not indexed. MongoDB's search has no such limit. |
+| `Cassandra error!! ... timed out` | Cassandra may still be starting or is busy. Wait a moment and try again. |
+| Loading is slow | `Languages.json` has about 3.3 million rows, so give it a few minutes. |
 | Want a fresh start | Choose option 1 and answer `y` to clear and reload. |
