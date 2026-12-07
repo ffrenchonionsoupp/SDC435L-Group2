@@ -16,8 +16,8 @@ cassandra-driver>=3.29  # Cassandra client (DataStax Python driver)
 # Optional: reads settings from a .env file
 python-dotenv>=1.0
 
-# Week 4 - Neo4j (uncomment when added)
-# neo4j>=5.20
+# Week 4 - Neo4j 
+ neo4j>=5.20
 
 # Week 5 - SQLite uses Python's built-in sqlite3 module (no install needed)
 

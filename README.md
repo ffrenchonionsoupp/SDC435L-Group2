@@ -9,7 +9,7 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 | 1    | Redis     | In-memory key-value   | Complete     |
 | 2    | MongoDB   | Document              | Complete     |
 | 3    | Cassandra | Wide-column           | Complete     |
-| 4    | Neo4j     | Graph                 | Planned...   |
+| 4    | Neo4j     | Graph                 | Complete     |
 | 5    | SQLite    | Relational            | Planned...   |
 
 ## Team Members
@@ -24,6 +24,7 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 - **Redis Server 7.x** (Week 1)
 - **MongoDB Community Server 6.x or newer** (Week 2)
 - **Apache Cassandra 4.x or newer** (Week 3)
+- **Neo4j 5.x** (Week 4; Neo4j 4.4 also works)
 
 You only need the database servers you want to use. Each database has its own menu, and a menu that cannot connect simply shows an error message.
 
@@ -37,7 +38,7 @@ cd SDC435L-Group2
 ```bash
 pip install -r requirements.txt
 ```
-This installs `redis`, `pymongo`, `cassandra-driver`, and the optional `python-dotenv`. Each package is optional: if one will not install, only that database's menu is unavailable and the app tells you which package is missing.
+This installs `redis`, `pymongo`, `cassandra-driver`, `neo4j`, and the optional `python-dotenv`. Each package is optional: if one will not install, only that database's menu is unavailable and the app tells you which package is missing.
 
 ### 3. Start the database servers
 #### Redis (Linux)
@@ -66,6 +67,20 @@ nodetool status
 ```
 Cassandra can take a minute to start. If `nodetool status` shows an error, wait and try again. 
 
+#### Neo4j
+Windows (course VCASTLE machine), following the graph database guided practices:
+1. Open **Neo4j Desktop** (choose *Register later* or *Later* if a pop-up appears).
+2. Click **Create instance**, name it (for example `GitHub Archive`), set a password (the guided practices use `password1`), and click **Create**.
+3. Click the **Start** button for the instance.
+
+Linux:
+```bash
+sudo systemctl start neo4j
+sudo systemctl status neo4j
+```
+
+Neo4j runs at `neo4j://localhost:7687`. The user is `neo4j`. The app asks for the instance password when you choose Neo4j (the typing is hidden), or you can put it in `.env` as `NEO4J_PASSWORD`.
+
 ### 4. Add the dataset
 The dataset is **not** included in the repository because it is too large for GitHub.
 
@@ -85,6 +100,8 @@ REDIS_PORT=6379
 MONGO_URI=mongodb://localhost:27017/
 CASS_HOST=127.0.0.1
 CASS_PORT=9042
+NEO4J_URI=neo4j://localhost:7687
+NEO4J_USER=neo4j
 DATA_PATH=data/GitHubArchive-Dataset.zip
 ```
 - `DATA_PATH` can also point to the zip somewhere else (for example `~/Downloads/GitHubArchive-Dataset.zip`), or to a folder of the extracted `.json` files.
@@ -96,6 +113,7 @@ MONGO_USER=newAdminUser
 MONGO_PASSWORD=yourPassword
 CASS_USER=cassUser
 CASS_PASSWORD=yourPassword
+NEO4J_PASSWORD=password1
 ```
 Passwords are read from `.env` and never written in the code. `.env` is listed in `.gitignore`, so it is never committed.
 
@@ -122,12 +140,12 @@ python main.py       # Windows
 1. Redis
 2. MongoDB
 3. Cassandra
-4. Neo4j      (coming Week 4)
+4. Neo4j
 5. SQLite     (coming Week 5)
 0. Exit
 ```
 ### Database menus
-Redis, MongoDB, and Cassandra all have the same options, so their results can be compared side by side:
+Redis, MongoDB, and Cassandra have the same options, so their results can be compared side by side. Neo4j uses the same options 1–5 (load and CRUD), and its options 6–8 are graph features (see Week 4 below):
 ```
  ★ Cassandra(0 commits stored)★
 1. Load dataset into Cassandra
@@ -140,7 +158,7 @@ Redis, MongoDB, and Cassandra all have the same options, so their results can be
 8. Commit search & top contributors
 0. Back to main menu
 ```
-**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB and Cassandra because `Languages.json` is large.
+**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB, Cassandra, and Neo4j because `Languages.json` is large.
 
 ### Things to try
 - **Options 3–5:** copy one of the sample commit hashes that are shown.
@@ -148,6 +166,9 @@ Redis, MongoDB, and Cassandra all have the same options, so their results can be
 - **Option 7 → 3 (Cassandra):** license distribution with a text bar chart.
 - **Option 8 → 1:** search commit messages for `memory leak`.
 - **Option 8 → 4 (Cassandra):** list the commits of `apple/swift`.
+- **Neo4j option 6 → 3:** find the connection path between two of the example authors shown.
+- **Neo4j option 7 → 1:** repositories that share contributors with `apple/swift`.
+- **Neo4j option 8 → 3:** enter `Python`, then paste the printed query into Neo4j Browser to see the graph.
 
 ### Input checks
 All typed input is cleaned before it is used: extra spaces and control characters are removed and the length is limited. Commit hashes must be 40 characters of `0-9` and `a-f`, repository names must look like `owner/repo`, and menu choices and numbers are validated. Values are always passed to the databases as parameters (never pasted into query text), so typed input cannot change a query.
@@ -209,10 +230,31 @@ Data is stored in the `GitHubArchive` keyspace (`SimpleStrategy`, replication fa
 
 ---
 
+## Week 4 Features (Neo4j)
+
+Neo4j stores the data as a graph of **nodes** connected by **relationships**:
+
+```
+(:Author {name})-[:AUTHORED]->(:Commit {hash, subject, message})
+(:Commit)-[:COMMITTED_TO]->(:Repository {name, watch_count})
+(:Author)-[:CONTRIBUTED_TO {commits}]->(:Repository)
+(:Repository)-[:WRITTEN_IN {bytes}]->(:Language {name})
+(:Repository)-[:LICENSED_UNDER]->(:License {name})
+```
+`CONTRIBUTED_TO` sums up how many commits an author made to a repository, so collaboration queries can go straight from authors to repositories. Only repositories that appear in the commit or license files are added (with their watch counts, licenses, and languages), so the graph loads in a few minutes. Each node type has a uniqueness constraint, which also creates an index. Queries that change data run in write transactions (`session.execute_write`) and lookups in read transactions (`session.execute_read`), as in the securing guided practice, and every value is passed as a `$parameter` instead of being added into the query text.
+
+| Feature | Description | Neo4j / Cypher concepts | Dataset files |
+|---|---|---|---|
+| **Data loader** | Creates constraints, then sends rows in batches of 5,000 to `UNWIND` queries that `MERGE` nodes and create relationships. Asks before deleting and reloading. | `UNWIND`, `MERGE`, `CREATE`, constraints | Commits, Sample_Commits, Licenses, Sample_Repos, Languages |
+| **CRUD** | Create a Commit node linked to its Author and Repository; read it with its connections; update its message (`SET`) or move it to another author or repository (delete and recreate the relationship); delete it with `DETACH DELETE`. Authors or repositories left with no relationships are removed. | `CREATE`, `MATCH`, `SET`, `DETACH DELETE` | Commits, Sample_Commits |
+| **1. Collaboration patterns** | An author's collaborators (authors who committed to the same repositories), the most collaborative authors, the shortest connection path between two authors, and the most active authors. | Multi-hop patterns, `shortestPath`, `collect`, `count(DISTINCT)` | Commits, Sample_Commits |
+| **2. Similar repositories** | Repositories similar to a chosen one through shared contributors or shared languages, and a repository lookup (watchers, license, languages, contributors, commits). | Two-hop traversals, `OPTIONAL MATCH` | Commits, Licenses, Sample_Repos, Languages |
+| **3. Language network** | Languages most often used together, the most-watched repositories using a language, and a language's connections shown as a text bar chart plus a Cypher query to view the graph in Neo4j Browser. | Co-occurrence patterns, graph visualization | Languages, Sample_Repos |
+
 ## Project Structure
 ```
 .
-├── main.py           # Application: menus, Redis, MongoDB, and Cassandra CRUD and features
+├── main.py           # Application: menus, Redis, MongoDB, Cassandra, and Neo4j CRUD and features
 ├── data/             # GitHubArchive-Dataset.zip goes here (not committed)
 ├── requirements.txt
 ├── .env              # Optional local settings and logins (not committed)
@@ -226,6 +268,9 @@ Data is stored in the `GitHubArchive` keyspace (`SimpleStrategy`, replication fa
 |---|---|
 | `ERROR: Could not connect to Redis` | Start Redis (`sudo service redis-server start`) and check with `redis-cli ping`. |
 | `ERROR: Could not connect to MongoDB` | Start MongoDB (`net start MongoDB` as administrator on Windows, or `sudo systemctl start mongod` on Linux). |
+| `ERROR: Could not connect to Neo4j (AuthError)` | The username or password is wrong. Log in to Neo4j Browser (http://localhost:7474) to check or reset it. |
+| `ERROR: Could not connect to Neo4j (ServiceUnavailable)` | Neo4j is not running. Click **Start** on your instance in Neo4j Desktop (or run `sudo systemctl start neo4j` on Linux). |
+| `Author ... was not found` (Neo4j) | Author names are case-sensitive. Copy one of the example authors shown. |
 | `ERROR: Could not connect to Cassandra` | Start Cassandra (`sudo systemctl start cassandra`), wait a minute, and check with `nodetool status`. |
 | `The ... package is not installed` | Install the package named in the message, e.g. `pip install cassandra-driver`. If it still fails, run `python -m pip install <package>`. |
 | `pymongo.errors.InvalidURI: Bad database name` | `MONGO_URI` has extra text after `27017/`. It should be exactly `mongodb://localhost:27017/`. |
