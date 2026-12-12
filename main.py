@@ -1,7 +1,7 @@
 """
  Names:       Francis Hampton, Emily Gillespie, Daniel Dobyns, and Joshua Taylor
- Date:        December 6, 2026
- Assignment:  SDC435L Group Project - Week 4: Neo4j Integration
+ Date:        December 12, 2026
+ Assignment:  SDC435L Group Project - Week 5: SQLite Integration
  Program:     GitHub Archive Explorer (main.py)
  Objective:   A menu-driven Python application that imports the
               GitHubArchive-Dataset into different databases, performs
@@ -11,6 +11,8 @@
                            licenses, commit search & top contributors
                 Week 4:    collaboration patterns, similar repositories,
                            language network (graph features)
+                Week 5:    repository files & popularity, repository
+                           languages, committers per repository
               Week 1 - Redis:     Strings, Sets, Sorted Sets and Hashes
               Week 2 - MongoDB:   Collections of documents, queries,
                                   indexes and aggregation pipelines
@@ -19,12 +21,16 @@
                                   tables and parameterized CQL
               Week 4 - Neo4j:     A graph of nodes and relationships
                                   queried with Cypher
+              Week 5 - SQLite:    Related tables with primary and foreign
+                                  keys, SQL joins, a view, a trigger,
+                                  a stored function and transactions
 """
 
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import zipfile
 from getpass import getpass
@@ -91,6 +97,8 @@ CASS_PASSWORD = os.getenv("CASS_PASSWORD")
 NEO4J_URI = os.getenv("NEO4J_URI", "neo4j://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")    # asked for (hidden) when connecting if not set
+
+SQLITE_DB = os.getenv("SQLITE_DB", "GitHubArchive.db")   # SQLite database file (created if missing)
 
 # Location of the dataset: the .zip file, or a folder of extracted .json files
 DATA_PATH = os.path.expanduser(os.getenv("DATA_PATH", "data/GitHubArchive-Dataset.zip"))
@@ -1896,6 +1904,470 @@ def neo_menu(driver):
             print("Invalid option.")
 
 # --
+# ★★★ WEEK 5 - SQLITE SECTION ★★★
+# --
+
+SQLITE_TABLES = [
+    """CREATE TABLE IF NOT EXISTS Repositories (
+           RepoName TEXT PRIMARY KEY,
+           WatchCount INTEGER CHECK (WatchCount >= 0),
+           License TEXT
+       );""",
+    """CREATE TABLE IF NOT EXISTS Authors (
+           AuthorName TEXT PRIMARY KEY,
+           Email TEXT
+       );""",
+    """CREATE TABLE IF NOT EXISTS Commits (
+           CommitHash TEXT PRIMARY KEY CHECK (length(CommitHash) = 40),
+           RepoName TEXT NOT NULL,
+           AuthorName TEXT NOT NULL,
+           Subject TEXT,
+           Message TEXT,
+           FOREIGN KEY(RepoName) REFERENCES Repositories(RepoName),
+           FOREIGN KEY(AuthorName) REFERENCES Authors(AuthorName)
+       );""",
+    """CREATE TABLE IF NOT EXISTS Languages (
+           RepoName TEXT NOT NULL,
+           LanguageName TEXT NOT NULL,
+           Bytes INTEGER CHECK (Bytes >= 0),
+           PRIMARY KEY (RepoName, LanguageName),
+           FOREIGN KEY(RepoName) REFERENCES Repositories(RepoName)
+       );""",
+    """CREATE TABLE IF NOT EXISTS Files (
+           RepoName TEXT NOT NULL,
+           Ref TEXT NOT NULL,
+           Path TEXT NOT NULL,
+           FileID TEXT,
+           PRIMARY KEY (RepoName, Ref, Path),
+           FOREIGN KEY(RepoName) REFERENCES Repositories(RepoName)
+       );""",
+    # Indexes make the JOIN and GROUP BY queries on these columns fast
+    "CREATE INDEX IF NOT EXISTS idxCommitsRepo ON Commits(RepoName);",
+    "CREATE INDEX IF NOT EXISTS idxCommitsAuthor ON Commits(AuthorName);",
+    "CREATE INDEX IF NOT EXISTS idxLanguagesName ON Languages(LanguageName);",
+    # Trigger: after a commit is deleted or moved to another author, remove the
+    # old author if they have no commits left (keeps the Authors table clean)
+    """CREATE TRIGGER IF NOT EXISTS removeUnusedAuthors
+       AFTER DELETE ON Commits
+       FOR EACH ROW
+       BEGIN
+           DELETE FROM Authors WHERE AuthorName = OLD.AuthorName
+           AND NOT EXISTS (SELECT 1 FROM Commits WHERE AuthorName = OLD.AuthorName);
+       END;""",
+    """CREATE TRIGGER IF NOT EXISTS removeUnusedAuthorsOnUpdate
+       AFTER UPDATE OF AuthorName ON Commits
+       FOR EACH ROW
+       BEGIN
+           DELETE FROM Authors WHERE AuthorName = OLD.AuthorName
+           AND NOT EXISTS (SELECT 1 FROM Commits WHERE AuthorName = OLD.AuthorName);
+       END;""",
+    # View: one summary row per repository, built by joining the other tables
+    """CREATE VIEW IF NOT EXISTS RepoSummary AS
+       SELECT R.RepoName, R.WatchCount, R.License,
+              (SELECT COUNT(*) FROM Commits C WHERE C.RepoName = R.RepoName) AS CommitCount,
+              (SELECT COUNT(DISTINCT C.AuthorName) FROM Commits C WHERE C.RepoName = R.RepoName) AS CommitterCount,
+              (SELECT COUNT(*) FROM Languages L WHERE L.RepoName = R.RepoName) AS LanguageCount,
+              (SELECT COUNT(*) FROM Files F WHERE F.RepoName = R.RepoName) AS FileCount
+       FROM Repositories R;""",
+]
+
+
+# --
+# SQLite helper functions
+# --
+def fileExtension(path):
+    """Stored SQL function: return a file's extension, e.g. 'src/app.py' -> '.py'."""
+    name = os.path.basename(path or "")
+    if "." not in name.strip("."):
+        return "(no extension)"
+    return "." + name.rsplit(".", 1)[1].lower()
+
+
+def sqlite_connect():
+    """Connect to (or create) the SQLite database file and set up its tables."""
+    print("Connecting to local SQLite database...")
+    try:
+        # timeout: wait up to 10 seconds if another connection is writing
+        db = sqlite3.connect(SQLITE_DB, timeout=10)
+        db.execute("PRAGMA foreign_keys = ON;")     # enforce FOREIGN KEY rules
+        db.execute("PRAGMA journal_mode = WAL;")    # readers and a writer can work at the same time
+        db.create_function("fileExtension", 1, fileExtension)   # stored SQL function
+        sqlite_create_tables(db)
+    except sqlite3.Error as error:
+        print("\nERROR: Could not open the SQLite database ({}).".format(error))
+        return None
+    print("Connected to {}!!".format(SQLITE_DB))
+    return db
+
+
+def sqlite_create_tables(db):
+    """Create the tables, indexes, triggers and view if they do not exist yet."""
+    for statement in SQLITE_TABLES:
+        db.execute(statement)
+    db.commit()
+
+
+def sqlite_delete_tables(db):
+    """Remove the view and all tables (children first because of the foreign keys)."""
+    print("\nRemoving the Tables from the database...")
+    db.execute("DROP VIEW IF EXISTS RepoSummary;")
+    for table in ("Files", "Languages", "Commits", "Authors", "Repositories"):
+        db.execute("DROP TABLE IF EXISTS {};".format(table))
+    db.commit()
+    print("Complete!")
+
+
+def sqlite_commit_count(db):
+    """Return the number of rows in the Commits table."""
+    return db.execute("SELECT COUNT(*) FROM Commits;").fetchone()[0]
+
+
+def sqlite_get_commit(db, sha):
+    """Return one commit joined with its repository details, or None."""
+    query = '''
+        SELECT C.CommitHash, C.RepoName, C.AuthorName, A.Email, C.Subject, C.Message,
+               R.WatchCount, R.License
+        FROM Commits C
+        INNER JOIN Authors A ON C.AuthorName = A.AuthorName
+        INNER JOIN Repositories R ON C.RepoName = R.RepoName
+        WHERE C.CommitHash = ?;
+    '''
+    return db.execute(query, (sha,)).fetchone()
+
+
+def sqlite_ask_for_commit(db, action):
+    """Show sample hashes, ask for one, and return (hash, commit row)."""
+    print("Sample commit hashes:")
+    for row in db.execute("SELECT CommitHash FROM Commits ORDER BY RANDOM() LIMIT 3;"):
+        print("  " + row[0])
+    sha = ask_commit_hash(action)
+    if not sha:
+        return None, None
+    row = sqlite_get_commit(db, sha)
+    if not row:
+        print("No commit found with hash {}.".format(sha))
+    return sha, row
+
+
+def sqlite_add_parents(db, repo, author):
+    """Make sure the Repositories and Authors rows a commit points to exist."""
+    db.execute("INSERT OR IGNORE INTO Repositories (RepoName) VALUES (?);", (repo,))
+    db.execute("INSERT OR IGNORE INTO Authors (AuthorName) VALUES (?);", (author,))
+
+
+# --
+# ***SQLITE CREATE SECTION***
+# --
+def sqlite_load_dataset(db):
+    """Import the dataset into the SQLite tables inside one transaction."""
+    if sqlite_commit_count(db) > 0:
+        if not ask_yes_no("SQLite already has data. Clear it and reload?"):
+            return
+    # If tables currently exist, remove them (as in the securing guided practice)
+    sqlite_delete_tables(db)
+    sqlite_create_tables(db)
+
+    print("Importing data from {} ...".format(DATA_PATH))
+
+    # Commits -> Commits rows, plus the authors and repositories they use
+    commitList, authorEmails = [], {}
+    for commit in unique_commits():
+        repo, author = repo_of(commit), author_of(commit)
+        authorEmails.setdefault(author, (commit.get("author") or {}).get("email"))
+        commitList.append((commit["commit"], repo, author,
+                           one_line(commit.get("subject") or commit.get("message"), 200),
+                           commit.get("message")))
+
+    # Licenses -> one license per repository
+    licenses = {row["repo_name"]: row["license"] for row in read_file("Licenses.json")}
+
+    # Files.json and Sample_Files.json -> the files stored in each repository
+    fileList = [(row["repo_name"], row.get("ref") or "", row["path"], row.get("id"))
+                for name in ("Files.json", "Sample_Files.json")
+                for row in read_file(name) if row.get("repo_name") and row.get("path")]
+
+    # Only repositories that appear in the commit, license or file data are kept,
+    # with their watch counts and languages, so the database stays a manageable size
+    keepRepos = {c[1] for c in commitList} | set(licenses) | {f[0] for f in fileList}
+    watchers = {row["repo_name"]: int(row["watch_count"]) for row in read_file("Sample_Repos.json")
+                if row["repo_name"] in keepRepos}
+    print("  (Languages.json is large - this takes a minute)")
+    languageList = [(row["repo_name"], lang["name"], int(lang["bytes"]))
+                    for row in read_file("Languages.json")
+                    if row["repo_name"] in keepRepos
+                    for lang in row.get("language") or []]
+
+    # Insert everything in one transaction: either all of it is saved, or none of it
+    print("  Inserting rows into the tables...")
+    try:
+        db.executemany("INSERT INTO Repositories (RepoName, WatchCount, License) VALUES (?, ?, ?);",
+                       [(repo, watchers.get(repo), licenses.get(repo)) for repo in keepRepos])
+        db.executemany("INSERT INTO Authors (AuthorName, Email) VALUES (?, ?);", authorEmails.items())
+        db.executemany("""INSERT INTO Commits (CommitHash, RepoName, AuthorName, Subject, Message)
+                          VALUES (?, ?, ?, ?, ?);""", commitList)
+        db.executemany("INSERT OR REPLACE INTO Languages (RepoName, LanguageName, Bytes) VALUES (?, ?, ?);",
+                       languageList)
+        db.executemany("INSERT OR IGNORE INTO Files (RepoName, Ref, Path, FileID) VALUES (?, ?, ?, ?);",
+                       fileList)
+        db.commit()
+    except sqlite3.Error as error:
+        db.rollback()     # undo the partly finished load
+        print("Load failed and was rolled back: {}".format(error))
+        return
+
+    print("\nDatabase created and data loaded!!")
+    for table in ("Repositories", "Authors", "Commits", "Languages", "Files"):
+        print("  {:<13} {:>10,} rows".format(table, db.execute("SELECT COUNT(*) FROM {};".format(table)).fetchone()[0]))
+
+
+def sqlite_create_commit(db):
+    """Insert a new commit row (and its author and repository if they are new)."""
+    print("\n~ Create a Commit ~")
+    fields = ask_new_commit()
+    if not fields:
+        return
+    repo, author, message = fields
+    sha = new_commit_hash(repo, author, message)
+    sqlite_add_parents(db, repo, author)
+    query = '''
+        INSERT INTO Commits (CommitHash, RepoName, AuthorName, Subject, Message)
+        VALUES (?, ?, ?, ?, ?);
+    '''
+    db.execute(query, (sha, repo, author, message, message))
+    db.commit()
+    print("New row inserted with hash: {}".format(sha))
+
+
+# --
+# ***SQLITE READ SECTION***
+# --
+def sqlite_read_commit(db):
+    """Look up a commit and show it joined with its repository's details."""
+    print("\n~ Read a Commit ~")
+    sha, row = sqlite_ask_for_commit(db, "read")
+    if row:
+        print_commit_summary(row[1], row[2], row[5])
+        print("  Repository watchers: {}   License: {}".format(
+            "{:,}".format(row[6]) if row[6] is not None else "not listed", row[7] or "not listed"))
+        if ask_yes_no("\nShow full row?"):
+            columns = ("CommitHash", "RepoName", "AuthorName", "Email", "Subject", "Message",
+                       "WatchCount", "License")
+            for column, value in zip(columns, row):
+                print("  {:<11} {}".format(column + ":", value))
+
+
+# --
+# ***SQLITE UPDATE SECTION***
+# --
+def sqlite_update_commit(db):
+    """Change the message, author or repository of a commit with UPDATE."""
+    print("\n~ Update a Commit ~")
+    sha, row = sqlite_ask_for_commit(db, "update")
+    if not row:
+        return
+    change = ask_update()
+    if not change:
+        return
+    choice, value = change
+
+    if choice == "1":
+        db.execute("UPDATE Commits SET Subject = ?, Message = ? WHERE CommitHash = ?;", (value, value, sha))
+    elif choice == "2":
+        sqlite_add_parents(db, row[1], value)      # the new author must exist (foreign key)
+        db.execute("UPDATE Commits SET AuthorName = ? WHERE CommitHash = ?;", (value, sha))
+    else:
+        sqlite_add_parents(db, value, row[2])      # the new repository must exist (foreign key)
+        db.execute("UPDATE Commits SET RepoName = ? WHERE CommitHash = ?;", (value, sha))
+    db.commit()
+
+    updated = sqlite_get_commit(db, sha)
+    print("Row has been updated to: ")
+    print("  RepoName={}, AuthorName={}, Subject={}".format(updated[1], updated[2], one_line(updated[4])))
+
+
+# --
+# ***SQLITE DELETE SECTION***
+# --
+def sqlite_delete_commit(db):
+    """Delete a commit row (the trigger removes its author if they have no commits left)."""
+    print("\n~ Delete a Commit ~")
+    sha, row = sqlite_ask_for_commit(db, "delete")
+    if not row or not ask_yes_no("Are you sure?"):
+        return
+
+    print("Previous Commit Count: {:,}".format(sqlite_commit_count(db)))
+    db.execute("DELETE FROM Commits WHERE CommitHash = ?;", (sha,))
+    db.commit()
+    print("Current Commit Count:  {:,}".format(sqlite_commit_count(db)))
+    print("Commit deleted.")
+
+
+# --
+# ***SQLITE KEY FEATURES***
+# --
+def sqlite_repo_files(db):
+    """Feature 1: files in the most popular repositories, file types, repository lookup."""
+    print("\n~ Repository Files & Popularity ~")
+    print("1. Number of files in the most-watched repositories\n2. Repositories with the most files")
+    print("3. Most common file types\n4. Look up a repository")
+    choice = ask_choice("Choose: ", ("1", "2", "3", "4"))
+
+    if choice == "1":
+        # INNER JOIN keeps only watched repositories that have files in the dataset
+        query = '''
+            SELECT R.RepoName, R.WatchCount, COUNT(F.Path) AS FileCount
+            FROM Repositories R
+            INNER JOIN Files F ON F.RepoName = R.RepoName
+            WHERE R.WatchCount IS NOT NULL
+            GROUP BY R.RepoName
+            ORDER BY R.WatchCount DESC
+            LIMIT ?;
+        '''
+        rows = db.execute(query, (ask_number("How many to show"),)).fetchall()
+        print("{:<4} {:<45} {:>10} {:>8}".format("#", "Repository", "Watchers", "Files"))
+        for rank, (repo, watchCount, fileCount) in enumerate(rows, start=1):
+            print("{:<4} {:<45} {:>10,} {:>8,}".format(rank, repo[:45], watchCount, fileCount))
+        if not rows:
+            print("No data yet!! Load the dataset first (option 1).")
+    elif choice == "2":
+        query = "SELECT RepoName, COUNT(*) FROM Files GROUP BY RepoName ORDER BY COUNT(*) DESC, RepoName LIMIT ?;"
+        print_ranking(db.execute(query, (ask_number("How many to show"),)).fetchall())
+    elif choice == "3":
+        # fileExtension() is the stored SQL function registered when connecting
+        query = '''
+            SELECT fileExtension(Path) AS Extension, COUNT(*) AS FileCount
+            FROM Files GROUP BY Extension ORDER BY FileCount DESC LIMIT ?;
+        '''
+        print_ranking(db.execute(query, (ask_number("How many to show", 15),)).fetchall())
+    elif choice == "4":
+        repo = ask_repo_name("Repository name, e.g. apple/swift: ")
+        if not repo:
+            return
+        row = db.execute("SELECT * FROM RepoSummary WHERE RepoName = ?;", (repo,)).fetchone()
+        if not row:
+            print("Repository '{}' is not in the database.".format(repo))
+            return
+        languages = db.execute("SELECT GROUP_CONCAT(LanguageName, ', ') FROM Languages WHERE RepoName = ?;",
+                               (repo,)).fetchone()[0]
+        print("\n  Repository:  {}".format(row[0]))
+        print("  Watchers:    {}".format("{:,}".format(row[1]) if row[1] is not None else "not listed"))
+        print("  License:     {}".format(row[2] or "not listed"))
+        print("  Commits:     {}  (by {} committer(s))".format(row[3], row[4]))
+        print("  Languages:   {}".format(languages or "not listed"))
+        print("  Files:       {}".format(row[6]))
+
+
+def sqlite_languages(db):
+    """Feature 2: unique languages per repository and language rankings."""
+    print("\n~ Repository Languages ~")
+    print("1. Repositories with the most unique languages\n2. Language leaderboard")
+    print("3. How many repositories use at least N languages")
+    choice = ask_choice("Choose: ", ("1", "2", "3"))
+
+    if choice == "1":
+        query = '''
+            SELECT RepoName, COUNT(DISTINCT LanguageName) AS LanguageCount
+            FROM Languages GROUP BY RepoName
+            ORDER BY LanguageCount DESC, RepoName LIMIT ?;
+        '''
+        rows = db.execute(query, (ask_number("How many to show"),)).fetchall()
+        print_ranking(rows)
+        if rows:
+            top = db.execute("SELECT GROUP_CONCAT(LanguageName, ', ') FROM Languages WHERE RepoName = ?;",
+                             (rows[0][0],)).fetchone()[0]
+            print("\n{} uses: {}".format(rows[0][0], top))
+    elif choice == "2":
+        print("1. By number of repositories\n2. By total size of code (bytes)")
+        order = "SUM(Bytes)" if ask_choice("Choose: ", ("1", "2")) == "2" else "COUNT(*)"
+        # order is one of two fixed strings chosen above, never typed text
+        query = "SELECT LanguageName, {} FROM Languages GROUP BY LanguageName ORDER BY {} DESC LIMIT ?;".format(order, order)
+        print_ranking(db.execute(query, (ask_number("How many languages to show", 15),)).fetchall())
+    elif choice == "3":
+        n = ask_number("Minimum number of languages", 5, maximum=50)
+        # HAVING filters the groups after they are counted
+        query = '''
+            SELECT RepoName FROM Languages GROUP BY RepoName
+            HAVING COUNT(DISTINCT LanguageName) >= ?;
+        '''
+        rows = db.execute(query, (n,)).fetchall()
+        total = db.execute("SELECT COUNT(DISTINCT RepoName) FROM Languages;").fetchone()[0] or 1
+        print("\n{:,} of {:,} repositories ({:.1f}%) use {} or more languages.".format(
+            len(rows), total, len(rows) / total * 100, n))
+        for (repo,) in rows[:5]:
+            print("  e.g. {}".format(repo))
+
+
+def sqlite_committers(db):
+    """Feature 3: committers per repository, with a text bar chart."""
+    print("\n~ Committers per Repository ~")
+    print("1. Average committers per repository (with chart)\n2. Repositories with the most committers")
+    print("3. Most active authors")
+    choice = ask_choice("Choose: ", ("1", "2", "3"))
+
+    # Number of different authors who committed to each repository
+    committers = "SELECT RepoName, COUNT(DISTINCT AuthorName) AS Committers FROM Commits GROUP BY RepoName"
+    if choice == "1":
+        stats = db.execute("SELECT AVG(Committers), MAX(Committers), COUNT(*) FROM ({});".format(committers)).fetchone()
+        if not stats[2]:
+            print("No data yet!! Load the dataset first (option 1).")
+            return
+        print("\nAverage committers per repository: {:.2f}  (max {}, across {:,} repositories)".format(*stats))
+        # Group repositories by how many committers they have: 1, 2, ... 9, 10+
+        query = '''
+            SELECT CASE WHEN Committers >= 10 THEN '10+' ELSE CAST(Committers AS TEXT) END AS Bucket,
+                   COUNT(*) AS Repos, MIN(Committers) AS SortKey
+            FROM ({}) GROUP BY Bucket ORDER BY SortKey;
+        '''.format(committers)
+        rows = db.execute(query).fetchall()
+        biggest = max(repos for _, repos, _ in rows)
+        print("\nRepositories by number of committers:")
+        for bucket, repos, _ in rows:
+            bar = "#" * max(1, int(repos / biggest * 40))
+            print("  {:>3} committer(s)  {:>8,}  {}".format(bucket, repos, bar))
+    elif choice == "2":
+        query = committers + " ORDER BY Committers DESC, RepoName LIMIT ?;"
+        print_ranking(db.execute(query, (ask_number("How many to show"),)).fetchall())
+    elif choice == "3":
+        query = '''
+            SELECT AuthorName, COUNT(*) AS CommitCount FROM Commits
+            GROUP BY AuthorName ORDER BY CommitCount DESC, AuthorName LIMIT ?;
+        '''
+        print_ranking(db.execute(query, (ask_number("How many to show"),)).fetchall())
+
+
+# --
+# SQLite menu
+# --
+def sqlite_menu(db):
+    actions = {"1": sqlite_load_dataset, "2": sqlite_create_commit, "3": sqlite_read_commit,
+               "4": sqlite_update_commit, "5": sqlite_delete_commit,
+               "6": sqlite_repo_files, "7": sqlite_languages, "8": sqlite_committers}
+    while True:
+        print("\n ★ SQLite({:,} commits stored)★".format(sqlite_commit_count(db)))
+        print("1. Load dataset into SQLite")
+        print("2. Create a commit")
+        print("3. Read a commit")
+        print("4. Update a commit")
+        print("5. Delete a commit")
+        print("6. Repository files & popularity")
+        print("7. Repository languages")
+        print("8. Committers per repository")
+        print("0. Back to main menu")
+        choice = clean_input("Choose an option: ", 2)
+        if choice == "0":
+            db.close()   # close connection to database
+            print("Connection to SQLite closed.")
+            return
+        if choice in actions:
+            try:
+                actions[choice](db)
+            except sqlite3.Error as error:
+                db.rollback()   # undo any half-finished change
+                print("SQLite error!! {}".format(error))
+        else:
+            print("Invalid option.")
+
+# --
 # Main menu
 # --
 def main():
@@ -1905,7 +2377,7 @@ def main():
         print("2. MongoDB")
         print("3. Cassandra")
         print("4. Neo4j")
-        print("5. SQLite     (coming Week 5)")
+        print("5. SQLite")
         print("0. Exit")
         choice = clean_input("Choose an option: ", 2)
         if choice == "1":
@@ -1925,7 +2397,9 @@ def main():
             if driver is not None:
                 neo_menu(driver)
         elif choice == "5":
-            print("This database will be added in a later week.")
+            db = sqlite_connect()
+            if db is not None:
+                sqlite_menu(db)
         elif choice == "0":
             print("\nProgram has ended!!")
             break

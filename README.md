@@ -10,7 +10,7 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 | 2    | MongoDB   | Document              | Complete     |
 | 3    | Cassandra | Wide-column           | Complete     |
 | 4    | Neo4j     | Graph                 | Complete     |
-| 5    | SQLite    | Relational            | Planned...   |
+| 5    | SQLite    | Relational            | Complete     |
 
 ## Team Members
 - Francis Hampton
@@ -25,6 +25,7 @@ A menu-driven Python command-line application that loads the course **GitHubArch
 - **MongoDB Community Server 6.x or newer** (Week 2)
 - **Apache Cassandra 4.x or newer** (Week 3)
 - **Neo4j 5.x** (Week 4; Neo4j 4.4 also works)
+- **SQLite** (Week 5): built into Python, nothing to install. The database is the file `GitHubArchive.db`, created next to `main.py` the first time you choose SQLite.
 
 You only need the database servers you want to use. Each database has its own menu, and a menu that cannot connect simply shows an error message.
 
@@ -102,6 +103,7 @@ CASS_HOST=127.0.0.1
 CASS_PORT=9042
 NEO4J_URI=neo4j://localhost:7687
 NEO4J_USER=neo4j
+SQLITE_DB=GitHubArchive.db
 DATA_PATH=data/GitHubArchive-Dataset.zip
 ```
 - `DATA_PATH` can also point to the zip somewhere else (for example `~/Downloads/GitHubArchive-Dataset.zip`), or to a folder of the extracted `.json` files.
@@ -124,7 +126,8 @@ Passwords are read from `.env` and never written in the code. `.env` is listed i
 | `Languages.json` | ~3.3 million | Each repository's languages and bytes of code | Feature 1 |
 | `Sample_Repos.json` | 400,000 | Repository name and watch count | Feature 2 |
 | `Licenses.json` | 25,000 | Repository name and license | Feature 2 |
-| `Files.json`, `Contents.json` (+ samples) | 25,000 each | File paths and file contents | Later weeks |
+| `Files.json`, `Sample_Files.json` | 25,000 each | File paths in each repository | SQLite Feature 1 |
+| `Contents.json`, `Sample_Contents.json` | 25,000 each | File contents | Not used |
 
 ---
 
@@ -141,11 +144,11 @@ python main.py       # Windows
 2. MongoDB
 3. Cassandra
 4. Neo4j
-5. SQLite     (coming Week 5)
+5. SQLite 
 0. Exit
 ```
 ### Database menus
-Redis, MongoDB, and Cassandra have the same options, so their results can be compared side by side. Neo4j uses the same options 1–5 (load and CRUD), and its options 6–8 are graph features (see Week 4 below):
+Redis, MongoDB, and Cassandra have the same options, so their results can be compared side by side. Neo4j and SQLite use the same options 1–5 (load and CRUD), and their options 6–8 are features suited to each database (see Weeks 4 and 5 below):
 ```
  ★ Cassandra(0 commits stored)★
 1. Load dataset into Cassandra
@@ -158,7 +161,7 @@ Redis, MongoDB, and Cassandra have the same options, so their results can be com
 8. Commit search & top contributors
 0. Back to main menu
 ```
-**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB, Cassandra, and Neo4j because `Languages.json` is large.
+**Run option 1 first** in each menu to load the dataset before using options 2–8. Loading takes a minute or two in Redis and several minutes in MongoDB, Cassandra, and Neo4j (about a minute in SQLite) because `Languages.json` is large.
 
 ### Things to try
 - **Options 3–5:** copy one of the sample commit hashes that are shown.
@@ -169,6 +172,8 @@ Redis, MongoDB, and Cassandra have the same options, so their results can be com
 - **Neo4j option 6 → 3:** find the connection path between two of the example authors shown.
 - **Neo4j option 7 → 1:** repositories that share contributors with `apple/swift`.
 - **Neo4j option 8 → 3:** enter `Python`, then paste the printed query into Neo4j Browser to see the graph.
+- **SQLite option 6 → 4:** look up `apple/swift` (uses the `RepoSummary` view).
+- **SQLite option 8 → 1:** average committers per repository with a text bar chart.
 
 ### Input checks
 All typed input is cleaned before it is used: extra spaces and control characters are removed and the length is limited. Commit hashes must be 40 characters of `0-9` and `a-f`, repository names must look like `owner/repo`, and menu choices and numbers are validated. Values are always passed to the databases as parameters (never pasted into query text), so typed input cannot change a query.
@@ -251,11 +256,42 @@ Neo4j stores the data as a graph of **nodes** connected by **relationships**:
 | **2. Similar repositories** | Repositories similar to a chosen one through shared contributors or shared languages, and a repository lookup (watchers, license, languages, contributors, commits). | Two-hop traversals, `OPTIONAL MATCH` | Commits, Licenses, Sample_Repos, Languages |
 | **3. Language network** | Languages most often used together, the most-watched repositories using a language, and a language's connections shown as a text bar chart plus a Cypher query to view the graph in Neo4j Browser. | Co-occurrence patterns, graph visualization | Languages, Sample_Repos |
 
+## Week 5 Features (SQLite)
+
+Data is stored in `GitHubArchive.db` in five related tables:
+
+| Table | Primary key | Foreign keys | Other columns |
+|---|---|---|---|
+| `Repositories` | `RepoName` | | `WatchCount` (must be 0 or more), `License` |
+| `Authors` | `AuthorName` | | `Email` |
+| `Commits` | `CommitHash` (must be 40 characters) | `RepoName` → Repositories, `AuthorName` → Authors | `Subject`, `Message` |
+| `Languages` | (`RepoName`, `LanguageName`) | `RepoName` → Repositories | `Bytes` |
+| `Files` | (`RepoName`, `Ref`, `Path`) | `RepoName` → Repositories | `FileID` |
+
+Following the securing guided practice, the database also has:
+- a **view**, `RepoSummary`, that joins all the tables into one summary row per repository
+- a **trigger**, `removeUnusedAuthors`, that deletes an author once they have no commits left
+- a **stored SQL function**, `fileExtension()`, written in Python and used inside SQL queries
+- **foreign key and CHECK rules** (`PRAGMA foreign_keys = ON`), so invalid data is rejected
+- **transactions**: the whole load is saved with one `db.commit()`, or undone with `db.rollback()` if anything fails
+- **concurrency**: WAL mode and a 10-second timeout, so one connection can read while another writes
+
+Only repositories that appear in the commit, license, or file data are stored (with their watch counts and languages). Every value is passed with a `?` placeholder.
+
+| Feature | Description | SQL concepts | Dataset files |
+|---|---|---|---|
+| **Data loader** | Drops and recreates the tables (asking first if data exists), then inserts all rows with `executemany` inside one transaction. | `CREATE TABLE`, `executemany`, `commit` / `rollback` | Commits, Sample_Commits, Licenses, Files, Sample_Files, Sample_Repos, Languages |
+| **CRUD** | Create, read, update, and delete commits by hash. Read joins the commit with its author and repository; create and update add any new author or repository first to satisfy the foreign keys; delete shows the count before and after. | `INSERT`, `SELECT ... INNER JOIN`, `UPDATE`, `DELETE`, trigger | Commits, Sample_Commits |
+| **1. Repository files & popularity** | Number of files in the most-watched repositories, repositories with the most files, the most common file types, and a repository lookup. | `INNER JOIN`, `GROUP BY`, stored function, view | Files, Sample_Files, Sample_Repos, Licenses, Languages |
+| **2. Repository languages** | Repositories with the most unique languages, a language leaderboard by repositories or bytes, and how many repositories use at least N languages. | `COUNT(DISTINCT)`, `GROUP_CONCAT`, `HAVING` | Languages |
+| **3. Committers per repository** | The average number of committers per repository with a text bar chart of the distribution, the repositories with the most committers, and the most active authors. | Subqueries, `AVG`, `CASE` | Commits, Sample_Commits |
+
 ## Project Structure
 ```
 .
-├── main.py           # Application: menus, Redis, MongoDB, Cassandra, and Neo4j CRUD and features
+├── main.py           # Application: menus, Redis, MongoDB, Cassandra, Neo4j, and SQLite CRUD and features
 ├── data/             # GitHubArchive-Dataset.zip goes here (not committed)
+├── GitHubArchive.db  # SQLite database, created by the app (not committed)
 ├── requirements.txt
 ├── .env              # Optional local settings and logins (not committed)
 └── README.md
@@ -271,6 +307,8 @@ Neo4j stores the data as a graph of **nodes** connected by **relationships**:
 | `ERROR: Could not connect to Neo4j (AuthError)` | The username or password is wrong. Log in to Neo4j Browser (http://localhost:7474) to check or reset it. |
 | `ERROR: Could not connect to Neo4j (ServiceUnavailable)` | Neo4j is not running. Click **Start** on your instance in Neo4j Desktop (or run `sudo systemctl start neo4j` on Linux). |
 | `Author ... was not found` (Neo4j) | Author names are case-sensitive. Copy one of the example authors shown. |
+| `SQLite error!! database is locked` | Another program (for example DB Browser for SQLite) has the database open for writing. Close it and try again. |
+| SQLite tables look wrong after changing the code | Choose option 1 and answer `y` to drop and recreate the tables, or delete `GitHubArchive.db` and run the app again. |
 | `ERROR: Could not connect to Cassandra` | Start Cassandra (`sudo systemctl start cassandra`), wait a minute, and check with `nodetool status`. |
 | `The ... package is not installed` | Install the package named in the message, e.g. `pip install cassandra-driver`. If it still fails, run `python -m pip install <package>`. |
 | `pymongo.errors.InvalidURI: Bad database name` | `MONGO_URI` has extra text after `27017/`. It should be exactly `mongodb://localhost:27017/`. |
